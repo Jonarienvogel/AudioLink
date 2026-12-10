@@ -4,22 +4,24 @@ using System.Net.Sockets;
 using System.Text;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
+using Concentus;
+using Concentus.Enums;
 
 namespace AudioLink;
 
 /// <summary>
-/// Nimmt den Windows-Systemton (WASAPI Loopback) auf, wandelt ihn in 48 kHz / 16 Bit / Stereo
-/// und schickt ihn in 5-ms-Paketen per UDP an alle angemeldeten Handys.
+/// Nimmt den Windows-Systemton (WASAPI Loopback) auf, wandelt ihn in 48 kHz Stereo
+/// und schickt ihn als Opus (10-ms-Pakete) per UDP an alle angemeldeten Handys.
 /// Protokoll (alle Pakete beginnen mit "ALNK"):
 ///   Handy→PC  [ALNK][1]            HELLO (Keepalive, jede Sekunde)
-///   PC→Handy  [ALNK][3]            ACK
-///   PC→Handy  [ALNK][2][seq u32 LE][PCM s16le stereo, 240 Frames]
+///   PC→Handy  [ALNK][3][Name]     ACK
+///   PC→Handy  [ALNK][4][seq u32 LE][Opus-Paket, 10 ms, 48 kHz Stereo, 128 kbit/s VBR]
 ///   PC→LAN    "ALNK|B|<Name>"      Beacon (Broadcast Port 49200, alle 2 s)
 /// </summary>
 sealed class AudioServer : IDisposable
 {
     public const int BeaconPort = 49200, ControlPort = 49201;
-    const int OutRate = 48000, FrameSamples = 240, Header = 9;
+    const int OutRate = 48000, FrameSamples = 480, Header = 9, Bitrate = 128000; // 10 ms Opus-Frames
     static readonly byte[] Magic = { (byte)'A', (byte)'L', (byte)'N', (byte)'K' };
 
     readonly UdpClient udp = new(new IPEndPoint(IPAddress.Any, ControlPort));
@@ -36,7 +38,9 @@ sealed class AudioServer : IDisposable
     readonly List<float> pend = new();
     double pos;
     double ratio = 1;
-    readonly byte[] packet = new byte[Header + FrameSamples * 4];
+    readonly byte[] packet = new byte[Header + 1400];
+    readonly short[] pcm = new short[FrameSamples * 2];
+    IOpusEncoder? enc;
     int packetFill;
 
     public string? LastError { get; private set; }
@@ -60,7 +64,9 @@ sealed class AudioServer : IDisposable
                 if (d.Length < 5 || d[0] != Magic[0] || d[1] != Magic[1] || d[2] != Magic[2] || d[3] != Magic[3]) continue;
                 if (d[4] != 1) continue;
                 lock (gate) clients[r.RemoteEndPoint] = DateTime.UtcNow;
-                var ack = new byte[] { Magic[0], Magic[1], Magic[2], Magic[3], 3 };
+                var name = Encoding.UTF8.GetBytes(Environment.MachineName);
+                var ack = new byte[5 + name.Length];
+                Array.Copy(Magic, ack, 4); ack[4] = 3; name.CopyTo(ack, 5);
                 await udp.SendAsync(ack, ack.Length, r.RemoteEndPoint);
             }
             catch (OperationCanceledException) { return; }
@@ -136,6 +142,8 @@ sealed class AudioServer : IDisposable
         var f = c.WaveFormat;
         ratio = f.SampleRate / (double)OutRate;
         pend.Clear(); pos = 0; packetFill = 0;
+        enc = OpusCodecFactory.CreateEncoder(OutRate, 2, OpusApplication.OPUS_APPLICATION_AUDIO);
+        enc.Bitrate = Bitrate; enc.UseVBR = true; enc.Complexity = 6;
         c.DataAvailable += OnData;
         c.RecordingStopped += (_, e) =>
         {
@@ -197,23 +205,20 @@ sealed class AudioServer : IDisposable
 
     void Emit(float v)
     {
-        if (packetFill == 0)
-        {
-            Array.Copy(Magic, packet, 4);
-            packet[4] = 2;
-            BitConverter.TryWriteBytes(packet.AsSpan(5, 4), seq++);
-        }
-        short s = (short)Math.Clamp((int)Math.Round(v * 32767f), short.MinValue, short.MaxValue);
-        packet[Header + packetFill * 2] = (byte)s;
-        packet[Header + packetFill * 2 + 1] = (byte)(s >> 8);
-        if (++packetFill == FrameSamples * 2)
-        {
-            packetFill = 0;
-            IPEndPoint[] targets;
-            lock (gate) targets = clients.Keys.ToArray();
-            foreach (var t in targets)
-                try { udp.Send(packet, packet.Length, t); } catch { }
-        }
+        pcm[packetFill++] = (short)Math.Clamp((int)Math.Round(v * 32767f), short.MinValue, short.MaxValue);
+        if (packetFill < pcm.Length) return;
+        packetFill = 0;
+        int len;
+        try { len = enc!.Encode(pcm, FrameSamples, packet.AsSpan(Header), 1400); }
+        catch (Exception ex) { LastError = ex.Message; return; }
+        if (len <= 1) return;
+        Array.Copy(Magic, packet, 4);
+        packet[4] = 4; // Opus
+        BitConverter.TryWriteBytes(packet.AsSpan(5, 4), seq++);
+        IPEndPoint[] targets;
+        lock (gate) targets = clients.Keys.ToArray();
+        foreach (var t in targets)
+            try { udp.Send(packet, Header + len, t); } catch { }
     }
 
     public void Dispose()
