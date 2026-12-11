@@ -18,9 +18,6 @@ import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import io.github.jaredmdobson.concentus.OpusDecoder
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 
 /**
  * Hört auf den Beacon des PCs (UDP 49200), meldet sich dort automatisch an (HELLO, 1x/s)
@@ -32,14 +29,11 @@ class StreamService : Service() {
         @Volatile var status: String = "Gestoppt"
         const val BEACON_PORT = 49200
         const val CONTROL_PORT = 49201
-        const val MAX_QUEUE = 5   // 50 ms
-        const val KEEP_QUEUE = 2  // 20 ms
-        const val FRAME = 480     // 10 ms @ 48 kHz
+        const val FRAME = JitterPlayer.FRAME
     }
 
     @Volatile private var running = false
-    class Pkt(val seq: Int, val data: ByteArray)
-    private val queue = ArrayBlockingQueue<Pkt>(128)
+    private val player = JitterPlayer()
     @Volatile private var beaconHost: String? = null
     @Volatile private var beaconName: String = ""
     @Volatile private var beaconTime = 0L
@@ -115,7 +109,7 @@ class StreamService : Service() {
 
     private fun netLoop() {
         val hello = byteArrayOf('A'.code.toByte(), 'L'.code.toByte(), 'N'.code.toByte(), 'K'.code.toByte(), 1)
-        var lastSeq = -1
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
         var lastHello = 0L
         var lastSweep = 0L
         while (running) {
@@ -138,7 +132,7 @@ class StreamService : Service() {
                     status = when {
                         !ok -> "Pausiert (Display aus)"
                         t == null -> "Suche PC im WLAN…"
-                        now - lastAck < 3000 -> "Verbunden mit " + (if (beaconName.isNotEmpty()) beaconName else t)
+                        now - lastAck < 3000 -> "Verbunden mit " + (if (beaconName.isNotEmpty()) beaconName else t) + " · " + player.targetMs.toInt() + " ms"
                         else -> "Verbinde mit $t…"
                     }
                     val p = DatagramPacket(buf, buf.size)
@@ -148,13 +142,15 @@ class StreamService : Service() {
                     lastAck = System.currentTimeMillis()
                     if (Prefs.of(this).getString("ip", "").isNullOrBlank()) { beaconHost = p.address.hostAddress; beaconTime = lastAck }
                     if (d[4].toInt() == 3 && p.length > 5) beaconName = String(d, 5, p.length - 5)
-                    if (d[4].toInt() == 4 && p.length > 9) {
+                    val type = d[4].toInt()
+                    if ((type == 4 || type == 5) && p.length > 11) {
                         val seq = (d[5].toInt() and 0xFF) or ((d[6].toInt() and 0xFF) shl 8) or
                             ((d[7].toInt() and 0xFF) shl 16) or ((d[8].toInt() and 0xFF) shl 24)
-                        if (lastSeq != -1 && seq - lastSeq <= 0 && seq - lastSeq > -1000) continue // alt/doppelt
-                        lastSeq = seq
-                        if (queue.size >= MAX_QUEUE) while (queue.size > KEEP_QUEUE) queue.poll() // Lag-Alarm: aufholen
-                        queue.offer(Pkt(seq, d.copyOfRange(9, p.length)))
+                        val len = (d[9].toInt() and 0xFF) or ((d[10].toInt() and 0xFF) shl 8)
+                        if (11 + len <= p.length) {
+                            player.push(seq, d.copyOfRange(11, 11 + len), type == 5)
+                            if (11 + len < p.length) player.pushRedundant(seq - 1, d.copyOfRange(11 + len, p.length))
+                        }
                     }
                 }
                 s.close()
@@ -187,7 +183,8 @@ class StreamService : Service() {
     }
 
     private fun playLoop() {
-        val rate = 48000
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val rate = JitterPlayer.RATE
         val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
@@ -196,35 +193,22 @@ class StreamService : Service() {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(min, 3840))
+            .setBufferSizeInBytes(maxOf(min, FRAME * 4 * 3))   // ≥ 30 ms Hardware-Puffer
             .build()
-        val dec = OpusDecoder(rate, 2)
-        val pcm = ShortArray(FRAME * 2)
-        var playing = false
-        var expected = -1
-        var lastData = System.currentTimeMillis()
+        val out = ShortArray(FRAME * 2)
+        var trackOn = false
+        var idle = 0
         try {
             while (running) {
-                val pk = queue.poll(200, TimeUnit.MILLISECONDS)
-                if (pk == null) {
-                    if (playing && System.currentTimeMillis() - lastData > 3000) { track.pause(); track.flush(); playing = false }
-                    continue
+                val audible = player.render(out)
+                if (audible) {
+                    idle = 0
+                    if (!trackOn) { track.play(); trackOn = true }
+                } else if (++idle > 300 && trackOn) {   // 3 s nichts → Soundkarte schlafen legen
+                    track.pause(); track.flush(); trackOn = false
                 }
-                lastData = System.currentTimeMillis()
-                if (!playing) { track.play(); playing = true }
-                try {
-                    // 1-3 verlorene Pakete: unhörbar per Packet-Loss-Concealment überbrücken
-                    if (expected != -1) {
-                        val gap = pk.seq - expected
-                        if (gap in 1..3) repeat(gap) {
-                            val n = dec.decode(null, 0, 0, pcm, 0, FRAME, false)
-                            track.write(pcm, 0, n * 2)
-                        }
-                    }
-                    val n = dec.decode(pk.data, 0, pk.data.size, pcm, 0, FRAME, false)
-                    track.write(pcm, 0, n * 2)
-                } catch (_: Exception) {}
-                expected = pk.seq + 1
+                // write() blockiert, bis Platz ist → Takt kommt von der Soundkarte des Handys
+                if (trackOn) track.write(out, 0, out.size) else Thread.sleep(10)
             }
         } finally {
             try { track.stop() } catch (_: Exception) {}

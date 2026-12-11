@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
-dependencies { implementation("io.github.jaredmdobson:concentus:1.0.2") }
+dependencies { implementation("io.github.jaredmdobson:concentus:1.0.2"); testImplementation("junit:junit:4.13.2") }
 android {
     namespace = "app.audiolink"
     compileSdk = 34
@@ -16,4 +16,5 @@ android {
     buildTypes { release { isMinifyEnabled = false } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
+    testOptions { unitTests.all { it.testLogging { showStandardStreams = true } } }
 }

@@ -5,7 +5,7 @@
 
 ## Funktionsweise
 PC sendet alle 2 s einen Beacon (UDP 49200). Das Handy sieht ihn, meldet sich per UDP 49201 an und bekommt den Systemton
-als Opus (48 kHz Stereo, 10-ms-Pakete, 128 kbit/s VBR) – klanglich praktisch nicht von Original zu unterscheiden, ca. 10x weniger Daten, Paketverluste werden per PLC überbrückt. Findet das Handy keinen Beacon, scannt es aktiv das WLAN-Subnetz.
+als Opus (48 kHz Stereo, 10-ms-Pakete, 160 kbit/s VBR, jedes Paket zusätzlich redundant im nächsten → ca. 300 kbit/s). Das Handy nutzt einen adaptiven Jitter-Puffer (30–250 ms, startet bei 50 ms) mit unhörbarem Drift-Ausgleich (±0,3 % Abspieltempo) statt Pakete wegzuwerfen. Findet das Handy keinen Beacon, scannt es aktiv das WLAN-Subnetz.
 Die PC-Aufnahme läuft nur, solange ein Handy angemeldet ist. Lag-Schutz: läuft der Puffer über (>40 ms), werden alte Pakete verworfen.
 "Nur bei eingeschaltetem Display" = Verbindung nur, wenn du am Handy bist.
 
@@ -16,3 +16,7 @@ Lokal: `dotnet publish pc -c Release` bzw. `gradle -p android assembleDebug`.
 ## Hinweise
 - Windows-Firewall-Dialog beim ersten Start mit "Zulassen" bestätigen (privates Netz).
 - Android: APK-Installation aus unbekannter Quelle erlauben, Akku-Optimierung für die App ausschalten.
+
+## Tests
+- `dotnet run --project tests/pc -c Release` – PC-Kette (Resampler + Opus) mit 44,1/48/96 kHz, Sinus-Analyse pro 10-ms-Fenster.
+- `gradle -p android testDebugUnitTest` – simuliert schlechtes WLAN (Jitter, Hänger, 1 % Verlust, Uhr-Abweichung, Pause) und vergleicht mit dem alten Verfahren.

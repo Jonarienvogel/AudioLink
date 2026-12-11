@@ -4,8 +4,6 @@ using System.Net.Sockets;
 using System.Text;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
-using Concentus;
-using Concentus.Enums;
 
 namespace AudioLink;
 
@@ -15,13 +13,13 @@ namespace AudioLink;
 /// Protokoll (alle Pakete beginnen mit "ALNK"):
 ///   Handy→PC  [ALNK][1]            HELLO (Keepalive, jede Sekunde)
 ///   PC→Handy  [ALNK][3][Name]     ACK
-///   PC→Handy  [ALNK][4][seq u32 LE][Opus-Paket, 10 ms, 48 kHz Stereo, 128 kbit/s VBR]
+///   PC→Handy  [ALNK][4|5][seq u32 LE][len u16][Opus 10 ms, 48 kHz Stereo, 160 kbit/s][Opus von seq-1]  (5 = nach Pause)
 ///   PC→LAN    "ALNK|B|<Name>"      Beacon (Broadcast Port 49200, alle 2 s)
 /// </summary>
 sealed class AudioServer : IDisposable
 {
     public const int BeaconPort = 49200, ControlPort = 49201;
-    const int OutRate = 48000, FrameSamples = 480, Header = 9, Bitrate = 128000; // 10 ms Opus-Frames
+    const int Header = 9;
     static readonly byte[] Magic = { (byte)'A', (byte)'L', (byte)'N', (byte)'K' };
 
     readonly UdpClient udp = new(new IPEndPoint(IPAddress.Any, ControlPort));
@@ -34,14 +32,12 @@ sealed class AudioServer : IDisposable
     string? captureDeviceId;
     uint seq;
 
-    // Resampler-Zustand
-    readonly List<float> pend = new();
-    double pos;
-    double ratio = 1;
-    readonly byte[] packet = new byte[Header + 1400];
-    readonly short[] pcm = new short[FrameSamples * 2];
-    IOpusEncoder? enc;
-    int packetFill;
+    Pipeline? pipeline;
+    float[] stereo = Array.Empty<float>();
+    readonly byte[] packet = new byte[Header + 2 + 2800];
+    readonly byte[] prev = new byte[1400];
+    int prevLen;
+    readonly System.Diagnostics.Stopwatch sinceSend = System.Diagnostics.Stopwatch.StartNew();
 
     public string? LastError { get; private set; }
     public int ClientCount { get { lock (gate) return clients.Count; } }
@@ -140,10 +136,7 @@ sealed class AudioServer : IDisposable
         var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
         var c = new WasapiLoopbackCapture(dev);
         var f = c.WaveFormat;
-        ratio = f.SampleRate / (double)OutRate;
-        pend.Clear(); pos = 0; packetFill = 0;
-        enc = OpusCodecFactory.CreateEncoder(OutRate, 2, OpusApplication.OPUS_APPLICATION_AUDIO);
-        enc.Bitrate = Bitrate; enc.UseVBR = true; enc.Complexity = 6;
+        pipeline = new Pipeline(f.SampleRate, Send);
         c.DataAvailable += OnData;
         c.RecordingStopped += (_, e) =>
         {
@@ -171,24 +164,16 @@ sealed class AudioServer : IDisposable
         bool isFloat = f.Encoding == WaveFormatEncoding.IeeeFloat ||
                        (f is WaveFormatExtensible wx && wx.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71"));
         var buf = e.Buffer;
+        if (stereo.Length < frames * 2) stereo = new float[frames * 2];
         for (int i = 0; i < frames; i++)
         {
             int o = i * f.BlockAlign;
             float l = Read(buf, o, bps, isFloat);
-            float r = ch > 1 ? Read(buf, o + bps, bps, isFloat) : l;
-            pend.Add(l); pend.Add(r);
+            stereo[i * 2] = l;
+            stereo[i * 2 + 1] = ch > 1 ? Read(buf, o + bps, bps, isFloat) : l;
         }
-        // linear resample → 48 kHz
-        while ((int)pos + 1 < pend.Count / 2)
-        {
-            int i = (int)pos; float t = (float)(pos - i);
-            float l = pend[i * 2] + (pend[i * 2 + 2] - pend[i * 2]) * t;
-            float r = pend[i * 2 + 1] + (pend[i * 2 + 3] - pend[i * 2 + 1]) * t;
-            Emit(l); Emit(r);
-            pos += ratio;
-        }
-        int drop = (int)pos;
-        if (drop > 0) { pend.RemoveRange(0, Math.Min(drop * 2, pend.Count)); pos -= drop; }
+        try { pipeline?.Push(stereo, frames); }
+        catch (Exception ex) { LastError = ex.Message; }
     }
 
     static float Read(byte[] b, int o, int bps, bool isFloat)
@@ -203,22 +188,24 @@ sealed class AudioServer : IDisposable
         };
     }
 
-    void Emit(float v)
+    void Send(byte[] opus, int len)
     {
-        pcm[packetFill++] = (short)Math.Clamp((int)Math.Round(v * 32767f), short.MinValue, short.MaxValue);
-        if (packetFill < pcm.Length) return;
-        packetFill = 0;
-        int len;
-        try { len = enc!.Encode(pcm, FrameSamples, packet.AsSpan(Header), 1400); }
-        catch (Exception ex) { LastError = ex.Message; return; }
-        if (len <= 1) return;
         Array.Copy(Magic, packet, 4);
-        packet[4] = 4; // Opus
+        // Typ 5 = erstes Paket nach einer Pause (Windows liefert bei Stille keine Daten) → Handy weiß: kein Netzproblem
+        packet[4] = (byte)(sinceSend.ElapsedMilliseconds > 80 ? 5 : 4);
+        sinceSend.Restart();
         BitConverter.TryWriteBytes(packet.AsSpan(5, 4), seq++);
+        // [Länge u16][aktuelles Opus-Paket][vorheriges Opus-Paket] → einzelne Verluste werden exakt wiederhergestellt
+        BitConverter.TryWriteBytes(packet.AsSpan(Header, 2), (ushort)len);
+        Array.Copy(opus, 0, packet, Header + 2, len);
+        int red = packet[4] == 5 ? 0 : prevLen;
+        Array.Copy(prev, 0, packet, Header + 2 + len, red);
+        Array.Copy(opus, prev, len); prevLen = len;
+        int total = Header + 2 + len + red;
         IPEndPoint[] targets;
         lock (gate) targets = clients.Keys.ToArray();
         foreach (var t in targets)
-            try { udp.Send(packet, Header + len, t); } catch { }
+            try { udp.Send(packet, total, t); } catch { }
     }
 
     public void Dispose()
