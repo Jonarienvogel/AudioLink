@@ -107,6 +107,36 @@ class MainActivity : Activity() {
         })
         root.addView(settings, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
 
+        // Latenz-Modus
+        root.addView(label("Latenz", 13f, textDim).apply { setPadding(dp(4), dp(24), 0, dp(8)) })
+        val modes = listOf("Minimal", "Ausgewogen", "Stabil")
+        val hints = listOf(
+            "So wenig Verzögerung wie möglich – bei WLAN-Hängern kurze Aussetzer",
+            "Wenig Verzögerung, merkt sich wiederkehrende WLAN-Hänger",
+            "Lieber etwas mehr Verzögerung, dafür nahezu keine Aussetzer")
+        val modeHint = label("", 12f, textDim).apply { setPadding(dp(4), dp(8), dp(4), 0) }
+        val seg = LinearLayout(this).apply { background = rounded(card, 14); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        val btns = ArrayList<TextView>()
+        fun select(m: Int) {
+            p.edit().putInt("latencyMode", m).apply()
+            btns.forEachIndexed { i, b ->
+                b.background = if (i == m) rounded(Color.parseColor("#1F3A2E"), 10, accent) else null
+                b.setTextColor(if (i == m) accent else textDim)
+            }
+            modeHint.text = hints[m]
+        }
+        modes.forEachIndexed { i, name ->
+            val b = label(name, 14f, textDim, true).apply {
+                gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener { select(i) }
+            }
+            btns += b
+            seg.addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        root.addView(seg, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(modeHint)
+        select(p.getInt("latencyMode", 1))
+
         // Manuelle IP
         root.addView(label("PC-IP manuell", 13f, textDim).apply { setPadding(dp(4), dp(24), 0, dp(8)) })
         root.addView(EditText(this).apply {

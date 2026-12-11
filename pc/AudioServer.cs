@@ -28,7 +28,7 @@ sealed class AudioServer : IDisposable
     readonly CancellationTokenSource cts = new();
     readonly MMDeviceEnumerator enumerator = new();
 
-    WasapiLoopbackCapture? capture;
+    WasapiCapture? capture;
     string? captureDeviceId;
     uint seq;
 
@@ -38,6 +38,8 @@ sealed class AudioServer : IDisposable
     readonly byte[] prev = new byte[1400];
     int prevLen;
     readonly System.Diagnostics.Stopwatch sinceSend = System.Diagnostics.Stopwatch.StartNew();
+
+    [ThreadStatic] static bool boosted;
 
     public string? LastError { get; private set; }
     public int ClientCount { get { lock (gate) return clients.Count; } }
@@ -134,7 +136,7 @@ sealed class AudioServer : IDisposable
     void StartCapture()
     {
         var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        var c = new WasapiLoopbackCapture(dev);
+        var c = new LowLatencyLoopback(dev);
         var f = c.WaveFormat;
         pipeline = new Pipeline(f.SampleRate, Send);
         c.DataAvailable += OnData;
@@ -159,7 +161,8 @@ sealed class AudioServer : IDisposable
 
     void OnData(object? s, WaveInEventArgs e)
     {
-        var f = ((WasapiLoopbackCapture)s!).WaveFormat;
+        if (!boosted) { Native.BoostThread(); boosted = true; }
+        var f = ((WasapiCapture)s!).WaveFormat;
         int ch = f.Channels, bps = f.BitsPerSample / 8, frames = e.BytesRecorded / f.BlockAlign;
         bool isFloat = f.Encoding == WaveFormatEncoding.IeeeFloat ||
                        (f is WaveFormatExtensible wx && wx.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71"));
@@ -214,5 +217,33 @@ sealed class AudioServer : IDisposable
         StopCapture();
         udp.Dispose();
         enumerator.Dispose();
+    }
+}
+
+/// <summary>
+/// Loopback mit 20-ms-Puffer statt NAudio-Standard 100 ms: NAudio pollt mit halber Puffergröße,
+/// also alle 10 ms statt alle 50 ms → keine 50-ms-Schübe mehr, ~20 ms weniger Latenz und viel weniger Jitter.
+/// </summary>
+sealed class LowLatencyLoopback : WasapiCapture
+{
+    public LowLatencyLoopback(MMDevice dev) : base(dev, false, 20) { }
+    protected override AudioClientStreamFlags GetAudioClientStreamFlags() =>
+        AudioClientStreamFlags.Loopback | base.GetAudioClientStreamFlags();
+}
+
+static class Native
+{
+    [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [System.Runtime.InteropServices.DllImport("avrt.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr AvSetMmThreadCharacteristics(string task, ref uint index);
+
+    /// <summary>1-ms-Timer, damit Thread.Sleep(10) wirklich 10 ms dauert (Standard: 15,6 ms).</summary>
+    public static void PreciseTimers() { try { timeBeginPeriod(1); } catch { } }
+
+    /// <summary>Aufnahme-Thread als Echtzeit-Audio-Thread (MMCSS "Pro Audio") einplanen.</summary>
+    public static void BoostThread()
+    {
+        try { uint i = 0; AvSetMmThreadCharacteristics("Pro Audio", ref i); } catch { }
+        try { Thread.CurrentThread.Priority = ThreadPriority.Highest; } catch { }
     }
 }

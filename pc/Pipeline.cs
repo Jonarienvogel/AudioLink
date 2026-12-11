@@ -25,7 +25,7 @@ public sealed class Pipeline
     {
         this.inRate = inRate;
         this.onPacket = onPacket;
-        enc = OpusCodecFactory.CreateEncoder(OutRate, 2, OpusApplication.OPUS_APPLICATION_AUDIO);
+        enc = OpusCodecFactory.CreateEncoder(OutRate, 2, OpusApplication.OPUS_APPLICATION_RESTRICTED_LOWDELAY); // reiner CELT-Modus: 2,5 statt 6,5 ms Codec-Verzögerung
         enc.Bitrate = Bitrate;
         enc.UseVBR = true;
         enc.UseConstrainedVBR = false;

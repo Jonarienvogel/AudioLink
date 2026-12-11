@@ -29,7 +29,7 @@ class StreamService : Service() {
         @Volatile var status: String = "Gestoppt"
         const val BEACON_PORT = 49200
         const val CONTROL_PORT = 49201
-        const val FRAME = JitterPlayer.FRAME
+        const val CHUNK = JitterPlayer.CHUNK
     }
 
     @Volatile private var running = false
@@ -42,6 +42,7 @@ class StreamService : Service() {
     private var audioSock: DatagramSocket? = null
     private var mcLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var perfLock: WifiManager.WifiLock? = null
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -59,6 +60,9 @@ class StreamService : Service() {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             mcLock = wm.createMulticastLock("audiolink").apply { setReferenceCounted(false); acquire() }
             wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "audiolink").apply { setReferenceCounted(false); acquire() }
+            // WLAN-Stromsparmodus aus: sonst sammelt der Router Pakete und liefert sie nur alle ~100 ms im Schwall
+            @Suppress("DEPRECATION")
+            perfLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "audiolink-hp").apply { setReferenceCounted(false); acquire() }
             Thread(::beaconLoop, "al-beacon").start()
             Thread(::netLoop, "al-net").start()
             Thread(::playLoop, "al-play").start()
@@ -71,7 +75,7 @@ class StreamService : Service() {
         status = "Gestoppt"
         try { beaconSock?.close() } catch (_: Exception) {}
         try { audioSock?.close() } catch (_: Exception) {}
-        mcLock?.release(); wifiLock?.release()
+        mcLock?.release(); wifiLock?.release(); perfLock?.release()
         super.onDestroy()
     }
 
@@ -120,6 +124,7 @@ class StreamService : Service() {
                 while (running) {
                     val now = System.currentTimeMillis()
                     val ok = allowed()
+                    player.mode = Prefs.of(this).getInt("latencyMode", 1)
                     val t = target()
                     if (ok && t != null && now - lastHello >= 1000) {
                         lastHello = now
@@ -132,7 +137,7 @@ class StreamService : Service() {
                     status = when {
                         !ok -> "Pausiert (Display aus)"
                         t == null -> "Suche PC im WLAN…"
-                        now - lastAck < 3000 -> "Verbunden mit " + (if (beaconName.isNotEmpty()) beaconName else t) + " · " + player.targetMs.toInt() + " ms"
+                        now - lastAck < 3000 -> "Verbunden mit " + (if (beaconName.isNotEmpty()) beaconName else t) + " · " + player.bufferMs() + " ms Puffer"
                         else -> "Verbinde mit $t…"
                     }
                     val p = DatagramPacket(buf, buf.size)
@@ -148,7 +153,7 @@ class StreamService : Service() {
                             ((d[7].toInt() and 0xFF) shl 16) or ((d[8].toInt() and 0xFF) shl 24)
                         val len = (d[9].toInt() and 0xFF) or ((d[10].toInt() and 0xFF) shl 8)
                         if (11 + len <= p.length) {
-                            player.push(seq, d.copyOfRange(11, 11 + len), type == 5)
+                            player.push(seq, d.copyOfRange(11, 11 + len), type == 5, System.nanoTime() / 1e6)
                             if (11 + len < p.length) player.pushRedundant(seq - 1, d.copyOfRange(11 + len, p.length))
                         }
                     }
@@ -193,9 +198,14 @@ class StreamService : Service() {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(min, FRAME * 4 * 3))   // ≥ 30 ms Hardware-Puffer
+            .setBufferSizeInBytes(maxOf(min, CHUNK * 4 * 16))   // Kapazität 80 ms, genutzt wird viel weniger
             .build()
-        val out = ShortArray(FRAME * 2)
+        // Hardware-Puffer klein starten (3 × 5 ms) und nur vergrößern, wenn die Soundkarte wirklich leerläuft
+        val chunkFrames = CHUNK
+        var hwFrames = maxOf(chunkFrames * 3, min / 4)
+        track.setBufferSizeInFrames(hwFrames)
+        var lastUnderruns = 0
+        val out = ShortArray(CHUNK * 2)
         var trackOn = false
         var idle = 0
         try {
@@ -203,12 +213,19 @@ class StreamService : Service() {
                 val audible = player.render(out)
                 if (audible) {
                     idle = 0
-                    if (!trackOn) { track.play(); trackOn = true }
-                } else if (++idle > 300 && trackOn) {   // 3 s nichts → Soundkarte schlafen legen
+                    if (!trackOn) { track.play(); trackOn = true; lastUnderruns = track.underrunCount }
+                } else if (++idle > 600 && trackOn) {   // 3 s nichts → Soundkarte schlafen legen
                     track.pause(); track.flush(); trackOn = false
                 }
                 // write() blockiert, bis Platz ist → Takt kommt von der Soundkarte des Handys
-                if (trackOn) track.write(out, 0, out.size) else Thread.sleep(10)
+                if (trackOn) {
+                    track.write(out, 0, out.size)
+                    val u = track.underrunCount
+                    if (u > lastUnderruns) {
+                        lastUnderruns = u
+                        if (hwFrames < chunkFrames * 12) { hwFrames += chunkFrames; track.setBufferSizeInFrames(hwFrames) }
+                    }
+                } else Thread.sleep(5)
             }
         } finally {
             try { track.stop() } catch (_: Exception) {}

@@ -11,6 +11,7 @@ static class Program
     {
         using var mutex = new Mutex(true, "AudioLink.SingleInstance", out bool first);
         if (!first) return;
+        Native.PreciseTimers();
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayApp());
     }
